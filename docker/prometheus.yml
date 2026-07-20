@@ -1,0 +1,14 @@
+global:
+  scrape_interval: 5s      # tight, so the dashboard moves during a load test
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+scrape_configs:
+  - job_name: tiny-llm-serving
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
+
+  # In-cluster this is replaced by the ServiceMonitor in
+  # deploy/k8s/monitoring.yaml, which discovers replicas dynamically.

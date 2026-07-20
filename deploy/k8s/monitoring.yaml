@@ -1,0 +1,151 @@
+# Prometheus scraping + alerting. Assumes kube-prometheus-stack is installed
+# in the `monitoring` namespace.
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: tls-serving
+  namespace: llm-serving
+  labels:
+    release: kube-prometheus-stack   # must match the operator's selector
+spec:
+  selector:
+    matchLabels: { app: tls-serving }
+  endpoints:
+    # Our platform metrics: TTFT, TPOT, routing, KV cache.
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+    # Ray's own metrics: actor counts, replica state, task queues.
+    - port: metrics
+      path: /metrics
+      interval: 30s
+---
+# DCGM exports real GPU telemetry (SM occupancy, memory, temperature, power).
+# Complements the serving metrics: ours tell you the service is slow, DCGM
+# tells you whether the GPU is the reason.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: dcgm-exporter
+  namespace: llm-serving
+  labels:
+    release: kube-prometheus-stack
+spec:
+  namespaceSelector:
+    matchNames: [gpu-operator]
+  selector:
+    matchLabels: { app: nvidia-dcgm-exporter }
+  endpoints:
+    - port: gpu-metrics
+      interval: 15s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: tls-serving-alerts
+  namespace: llm-serving
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: llm-serving-slo
+      rules:
+        # --- recording rules: precompute the expensive quantiles the
+        # --- dashboard and alerts both read.
+        - record: tls:ttft:p95
+          expr: |
+            histogram_quantile(0.95,
+              sum by (model, le) (rate(tls_time_to_first_token_seconds_bucket[5m])))
+        - record: tls:tpot:p95
+          expr: |
+            histogram_quantile(0.95,
+              sum by (model, le) (rate(tls_time_per_output_token_seconds_bucket[5m])))
+        - record: tls:output_tokens:rate5m
+          expr: sum by (model) (rate(tls_tokens_total{kind="completion"}[5m]))
+        - record: tls:error_ratio
+          expr: |
+            sum by (model) (rate(tls_requests_total{status="error"}[5m]))
+              /
+            clamp_min(sum by (model) (rate(tls_requests_total[5m])), 0.001)
+
+        # --- alerts
+        - alert: HighTimeToFirstToken
+          expr: tls:ttft:p95 > 2
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "p95 TTFT above 2s for {{ $labels.model }}"
+            description: >-
+              Users are waiting before seeing any output. Usually queueing:
+              check tls_engine_queued_requests and whether replicas are at
+              max_replicas.
+
+        - alert: SlowTokenGeneration
+          expr: tls:tpot:p95 > 0.2
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "p95 inter-token latency above 200ms for {{ $labels.model }}"
+            description: >-
+              Output streams slower than reading speed. Typically batch size
+              too large for the GPU, or KV cache thrashing.
+
+        - alert: KVCacheNearlyFull
+          expr: max by (model) (tls_engine_kv_cache_usage_ratio) > 0.95
+          for: 3m
+          labels: { severity: critical }
+          annotations:
+            summary: "KV cache above 95% for {{ $labels.model }}"
+            description: >-
+              vLLM is preempting and recomputing sequences. Throughput will
+              collapse before GPU utilization shows anything. Scale out or
+              reduce max_num_seqs / max_model_len.
+
+        - alert: RequestsQueueing
+          expr: sum by (model) (tls_engine_queued_requests) > 20
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.model }} has a persistent request backlog"
+
+        - alert: NoHealthyBackends
+          expr: max by (model) (tls_backends_healthy) == 0
+          for: 1m
+          labels: { severity: critical }
+          annotations:
+            summary: "No healthy backends for {{ $labels.model }}"
+            description: >-
+              All replicas are down. Requests are erroring or being shed to the
+              fallback model.
+
+        - alert: ElevatedFallbackRate
+          expr: sum(rate(tls_routing_fallbacks_total[5m])) > 1
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "Traffic is being served by fallback models"
+            description: >-
+              Clients are silently getting a different (usually smaller) model
+              than they asked for. Quality is degraded even though requests
+              succeed.
+
+        - alert: HighErrorRatio
+          expr: tls:error_ratio > 0.05
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "Over 5% of {{ $labels.model }} requests are failing"
+
+        - alert: GPUsIdleWhileScaledOut
+          expr: |
+            avg by (model) (tls_engine_running_requests) < 1
+              and on() hour() > 0
+          for: 30m
+          labels: { severity: info }
+          annotations:
+            summary: "Replicas are idle — check downscale_delay_s"
+            description: >-
+              Paying for GPUs that are not serving. Either downscale delay is
+              too long or min_replicas is set too high for this traffic.

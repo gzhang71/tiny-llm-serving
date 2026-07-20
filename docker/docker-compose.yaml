@@ -1,0 +1,27 @@
+# Local observability stack: run the platform with stub engines, then point
+# Prometheus and Grafana at it to see the real dashboard with real data.
+#
+#   docker compose -f docker/docker-compose.yaml up -d
+#   make run-local        # in another shell
+#   open http://localhost:3000   (admin / admin)
+services:
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    ports: ["9090:9090"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    extra_hosts:
+      # Lets the container scrape the server running on the host.
+      - "host.docker.internal:host-gateway"
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    ports: ["3000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_USERS_DEFAULT_THEME: dark
+    volumes:
+      - ../deploy/grafana:/var/lib/grafana/dashboards:ro
+      - ./grafana-provisioning:/etc/grafana/provisioning:ro
+    depends_on: [prometheus]

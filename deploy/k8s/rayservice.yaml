@@ -1,0 +1,156 @@
+# The serving cluster, managed by the KubeRay operator.
+#
+# RayService (not RayCluster) because it gives zero-downtime upgrades: on a spec
+# change KubeRay stands up a second cluster, waits for it to become healthy,
+# shifts traffic, then tears down the old one. For a service where a replica
+# takes ~a minute to load weights, that matters.
+#
+# Prereqs:
+#   helm install kuberay-operator kuberay/kuberay-operator -n ray-system --create-namespace
+#   GPU nodes labelled and tainted (see gpu-nodepool.yaml)
+apiVersion: ray.io/v1
+kind: RayService
+metadata:
+  name: tls-serving
+  namespace: llm-serving
+spec:
+  # Ray's own health gate before traffic is switched to a new cluster.
+  serviceUnhealthySecondThreshold: 900   # generous: large models load slowly
+  deploymentUnhealthySecondThreshold: 600
+
+  serveConfigV2: |
+    applications:
+      - name: default
+        import_path: tls.serve:app_builder
+        route_prefix: /
+        args:
+          config_path: /app/config/models.yaml
+        runtime_env:
+          env_vars:
+            # vLLM's own Prometheus metrics, scraped alongside ours.
+            VLLM_LOGGING_LEVEL: INFO
+        deployments:
+          # Values here override the defaults baked into the Serve graph, so
+          # capacity can be retuned without rebuilding the image.
+          - name: IngressDeployment
+            autoscaling_config:
+              min_replicas: 2
+              max_replicas: 8
+              target_ongoing_requests: 64
+          - name: model-llama-3.1-8b
+            autoscaling_config:
+              min_replicas: 2
+              max_replicas: 12
+              target_ongoing_requests: 32
+              upscale_delay_s: 10
+              downscale_delay_s: 300
+          - name: model-llama-3.1-70b
+            autoscaling_config:
+              min_replicas: 1
+              max_replicas: 3
+              target_ongoing_requests: 16
+              upscale_delay_s: 30
+              downscale_delay_s: 600
+
+  rayClusterConfig:
+    rayVersion: "2.35.0"
+
+    # ---- head: no GPU. Scheduling and HTTP proxy only. -------------------
+    headGroupSpec:
+      rayStartParams:
+        dashboard-host: "0.0.0.0"
+        num-gpus: "0"          # keep model replicas off the head
+      template:
+        spec:
+          containers:
+            - name: ray-head
+              image: ghcr.io/example/tiny-llm-serving:0.1.0
+              ports:
+                - { containerPort: 6379, name: gcs }
+                - { containerPort: 8265, name: dashboard }
+                - { containerPort: 8000, name: serve }
+                - { containerPort: 8080, name: metrics }
+              resources:
+                requests: { cpu: "4", memory: 16Gi }
+                limits:   { cpu: "8", memory: 32Gi }
+              readinessProbe:
+                httpGet: { path: /health, port: 8000 }
+                initialDelaySeconds: 30
+                periodSeconds: 10
+              livenessProbe:
+                httpGet: { path: /health, port: 8000 }
+                initialDelaySeconds: 120
+                periodSeconds: 30
+                failureThreshold: 5
+
+    workerGroupSpecs:
+      # ---- A10G pool: single-GPU replicas of the 8b model. ---------------
+      - groupName: gpu-a10g
+        replicas: 2
+        minReplicas: 2
+        maxReplicas: 12
+        rayStartParams:
+          # Advertises the custom resource the Serve deployment requests, which
+          # is how a model gets pinned to a GPU class it actually fits on.
+          resources: '"{\"accelerator_a10g\": 4}"'
+        template:
+          spec:
+            nodeSelector:
+              cloud.google.com/gke-accelerator: nvidia-a10g
+            # GPU nodes are tainted so CPU workloads cannot squat on them.
+            tolerations:
+              - key: nvidia.com/gpu
+                operator: Exists
+                effect: NoSchedule
+            containers:
+              - name: ray-worker
+                image: ghcr.io/example/tiny-llm-serving:0.1.0
+                resources:
+                  requests: { cpu: "8", memory: 48Gi, nvidia.com/gpu: 1 }
+                  # GPU limit must equal the request — the device plugin does
+                  # not support fractional or burstable GPU allocation.
+                  limits:   { cpu: "12", memory: 64Gi, nvidia.com/gpu: 1 }
+                volumeMounts:
+                  - { name: model-cache, mountPath: /models }
+                  # vLLM's workers communicate over shared memory; the 64MB
+                  # default /dev/shm causes NCCL hangs that look like network
+                  # faults.
+                  - { name: dshm, mountPath: /dev/shm }
+            volumes:
+              - name: model-cache
+                persistentVolumeClaim: { claimName: model-cache }
+              - name: dshm
+                emptyDir: { medium: Memory, sizeLimit: 16Gi }
+
+      # ---- A100 pool: 4-GPU tensor-parallel replicas of the 70b model. ---
+      - groupName: gpu-a100
+        replicas: 1
+        minReplicas: 1
+        maxReplicas: 3
+        rayStartParams:
+          resources: '"{\"accelerator_a100-80gb\": 8}"'
+        template:
+          spec:
+            nodeSelector:
+              cloud.google.com/gke-accelerator: nvidia-a100-80gb
+            tolerations:
+              - key: nvidia.com/gpu
+                operator: Exists
+                effect: NoSchedule
+            containers:
+              - name: ray-worker
+                image: ghcr.io/example/tiny-llm-serving:0.1.0
+                resources:
+                  # A whole 8-GPU node per worker pod: tensor-parallel shards
+                  # must share NVLink, and splitting a node between pods would
+                  # put the all-reduce on PCIe or the network.
+                  requests: { cpu: "48", memory: 512Gi, nvidia.com/gpu: 8 }
+                  limits:   { cpu: "96", memory: 768Gi, nvidia.com/gpu: 8 }
+                volumeMounts:
+                  - { name: model-cache, mountPath: /models }
+                  - { name: dshm, mountPath: /dev/shm }
+            volumes:
+              - name: model-cache
+                persistentVolumeClaim: { claimName: model-cache }
+              - name: dshm
+                emptyDir: { medium: Memory, sizeLimit: 64Gi }

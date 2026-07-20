@@ -1,0 +1,94 @@
+# Autoscaling here is three nested loops. Getting them ordered right is the
+# difference between scaling in ~90s and thrashing forever:
+#
+#   1. Ray Serve replica autoscaler (in rayservice.yaml)
+#      Adds/removes engine replicas on in-flight requests per replica.
+#      Fastest loop, seconds. Bounded by GPUs already in the Ray cluster.
+#
+#   2. KubeRay cluster autoscaler (enabled below)
+#      When Serve asks for a replica that no existing node can host, it adds a
+#      Ray worker pod. Bounded by nodes in the Kubernetes cluster.
+#
+#   3. Cluster autoscaler / node pool (gpu-nodepool.yaml)
+#      Adds a GPU node when a worker pod is Pending. Slowest, minutes:
+#      provisioning + image pull + weight load.
+#
+# Each outer loop must be slower than the inner one, or you provision nodes for
+# demand the inner loop was about to absorb.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ray-autoscaler-tuning
+  namespace: llm-serving
+data:
+  # Reference values; set on the RayService spec under
+  # rayClusterConfig.enableInTreeAutoscaling / autoscalerOptions.
+  notes: |
+    enableInTreeAutoscaling: true
+    autoscalerOptions:
+      upscalingMode: Default        # "Aggressive" only if cold start is cheap
+      idleTimeoutSeconds: 300       # keep a GPU node 5 min before releasing it
+---
+# KEDA scaling on a serving-quality signal rather than a resource signal.
+#
+# Why not a plain HPA on GPU utilization: an LLM engine pegs the GPU at ~100%
+# whether it is serving 2 requests or 200, because decode is memory-bandwidth
+# bound. GPU% therefore carries almost no information about whether you need
+# more replicas. Queue depth and KV-cache occupancy do — KV cache is the real
+# capacity ceiling, since vLLM starts preempting sequences when it fills
+# regardless of spare compute.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: tls-serving-8b
+  namespace: llm-serving
+spec:
+  scaleTargetRef:
+    apiVersion: ray.io/v1
+    kind: RayService
+    name: tls-serving
+  minReplicaCount: 2
+  maxReplicaCount: 12
+  # Long cooldown: releasing a replica throws away a loaded model.
+  cooldownPeriod: 300
+  pollingInterval: 15
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 30
+          policies:
+            - { type: Percent, value: 100, periodSeconds: 60 }
+        scaleDown:
+          # Shed at most one replica per 5 min. Aggressive scale-down is the
+          # usual cause of autoscaler oscillation on slow-starting workloads.
+          stabilizationWindowSeconds: 600
+          policies:
+            - { type: Pods, value: 1, periodSeconds: 300 }
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-operated.monitoring.svc:9090
+        metricName: tls_kv_cache_usage
+        # Scale out when the KV cache is persistently over 80% full.
+        query: |
+          max(tls_engine_kv_cache_usage_ratio{model="llama-3.1-8b"})
+        threshold: "0.80"
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-operated.monitoring.svc:9090
+        metricName: tls_queue_depth
+        # ...or when requests are waiting rather than decoding.
+        query: |
+          sum(tls_engine_queued_requests{model="llama-3.1-8b"})
+        threshold: "10"
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-operated.monitoring.svc:9090
+        metricName: tls_ttft_p95
+        # ...or when the user-perceived latency SLO is at risk.
+        query: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(tls_time_to_first_token_seconds_bucket{model="llama-3.1-8b"}[2m])))
+        threshold: "2.0"

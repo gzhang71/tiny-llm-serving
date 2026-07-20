@@ -1,0 +1,61 @@
+# Production model registry. Every model the platform serves, and how it lands
+# on GPUs. Used by both the Ray Serve app and the Kubernetes manifests.
+#
+# For a laptop run without GPUs, use config/local.yaml instead.
+
+default_model: llama-3.1-8b
+max_queue_depth: 1000
+request_timeout_s: 600
+
+models:
+  # Small, high-traffic model. One GPU per replica, scaled wide.
+  - name: llama-3.1-8b
+    aliases: [gpt-3.5-turbo, fast]
+    engine:
+      type: vllm
+      model_path: meta-llama/Llama-3.1-8B-Instruct
+      tensor_parallel_size: 1
+      gpu_memory_utilization: 0.90
+      max_model_len: 8192
+      # Cap concurrency: 256 sequences of 8k context would blow the KV cache
+      # long before compute saturates on a single 40GB card.
+      max_num_seqs: 128
+      enable_prefix_caching: true
+    gpu:
+      count: 1
+      kind: a10g
+    autoscaling:
+      min_replicas: 2       # keep a warm spare; cold start is ~60s
+      max_replicas: 12
+      target_ongoing_requests: 32
+      upscale_delay_s: 10
+      downscale_delay_s: 300
+    default_max_tokens: 1024
+    fallback: null
+
+  # Large model. Tensor-parallel across 4 GPUs on one node.
+  - name: llama-3.1-70b
+    aliases: [gpt-4, smart]
+    engine:
+      type: vllm
+      model_path: meta-llama/Llama-3.1-70B-Instruct
+      tensor_parallel_size: 4
+      gpu_memory_utilization: 0.92
+      max_model_len: 8192
+      max_num_seqs: 64
+      enable_prefix_caching: true
+    gpu:
+      count: 4              # must equal tensor_parallel_size
+      kind: a100-80gb
+      # All 4 shards on one node: every decode step does an all-reduce, and
+      # crossing the network for it would dominate the step time.
+      placement_strategy: STRICT_PACK
+    autoscaling:
+      min_replicas: 1
+      max_replicas: 3       # 12 GPUs at max — the expensive pool
+      target_ongoing_requests: 16
+      upscale_delay_s: 30   # slower: acquiring 4 GPUs takes a while
+      downscale_delay_s: 600
+    default_max_tokens: 2048
+    # Shed to the small model rather than erroring when the 70b pool is down.
+    fallback: llama-3.1-8b

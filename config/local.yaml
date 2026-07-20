@@ -1,0 +1,35 @@
+# Laptop config: same platform, no GPUs. Stub engines run the real continuous
+# batcher and stream real SSE, so routing, streaming, batching, metrics, and
+# fallback all behave as they do in production.
+
+default_model: llama-3.1-8b
+
+models:
+  - name: llama-3.1-8b
+    aliases: [gpt-3.5-turbo, fast]
+    engine:
+      type: stub
+      max_batch_size: 16
+      step_latency: 0.01     # ~100 tok/s per sequence
+    gpu:
+      count: 0
+    autoscaling:
+      min_replicas: 1
+      max_replicas: 4
+      target_ongoing_requests: 16
+    default_max_tokens: 64
+
+  - name: llama-3.1-70b
+    aliases: [gpt-4, smart]
+    engine:
+      type: stub
+      max_batch_size: 8
+      step_latency: 0.04     # bigger model, slower per token
+    gpu:
+      count: 0
+    autoscaling:
+      min_replicas: 1
+      max_replicas: 2
+      target_ongoing_requests: 8
+    default_max_tokens: 64
+    fallback: llama-3.1-8b

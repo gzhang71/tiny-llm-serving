@@ -1,0 +1,74 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm-serving
+  labels:
+    name: llm-serving
+---
+# Shared weight cache. Without it every replica cold-start pulls tens of GB from
+# HuggingFace, which dominates scale-up time and will get you rate limited.
+# ReadWriteMany so all GPU nodes share one copy.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-cache
+  namespace: llm-serving
+spec:
+  accessModes: [ReadWriteMany]
+  resources:
+    requests:
+      storage: 500Gi
+  storageClassName: standard-rwx
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tls-serving
+  namespace: llm-serving
+  labels:
+    app: tls-serving
+spec:
+  selector:
+    ray.io/serve: tls-serving-serve
+  ports:
+    - { name: http, port: 80, targetPort: 8000 }
+    - { name: metrics, port: 8080, targetPort: 8080 }
+---
+# Streaming responses need long timeouts and buffering disabled, or the ingress
+# will hold every SSE frame until the response completes — which looks exactly
+# like "streaming is broken".
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: tls-serving
+  namespace: llm-serving
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: llm.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: tls-serving
+                port: { number: 80 }
+---
+# A GPU replica is expensive and slow to replace; never let voluntary
+# disruption (node drain, cluster upgrade) take the whole pool at once.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: tls-serving-workers
+  namespace: llm-serving
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      ray.io/node-type: worker
